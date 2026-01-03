@@ -9,27 +9,30 @@ RANLIB   := ranlib
 endif
 
 ifndef CXX
-CXX      := g++
+CXX      := c++
 endif
 
 ifneq (,$(findstring /,$(shell whereis ccache)))
 CXX      := ccache $(CXX)
 endif
 
-CFLAGS   += --std=c++2a
+CFLAGS   += -std=c++2a
 CFLAGS   += -fno-strict-aliasing -fexceptions -fPIC
 CFLAGS   += -fdata-sections -ffunction-sections
 CFLAGS   += -funsigned-char
+CFLAGS  += $(shell pkg-config --cflags openssl 2>/dev/null)
 
-LFLAGS   += -Wl,--gc-sections
+# LFLAGS   += -Wl,--gc-sections
 LFLAGS   += -rdynamic
 
-XLIBS    += -lstdc++fs
+# XLIBS    += -lstdc++fs
+XLIBS   += $(shell pkg-config --libs openssl 2>/dev/null)
 
 WARNINGS := -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
 WARNINGS += -Wno-implicit-fallthrough
-WARNINGS += -Wno-maybe-uninitialized
+WARNINGS += -Wno-uninitialized
 WARNINGS += -Wcast-qual
+WARNINGS += -Wno-deprecated-declarations
 
 INCLUDES := -I../../include
 
@@ -59,7 +62,9 @@ endif
 
 ifdef LOGGER
 CFLAGS   += -D_REENTRANT -DLOGGER
+ifeq ($(OS),OS_LINUX)
 LIBS     += -lrt
+endif
 ifdef DEBUG
 CFLAGS   += -DDEBUG_LOGGER
 endif
@@ -122,4 +127,4 @@ $(CFG)/%.o : %.m
 all:
 
 $(CFG):
-	@mkdir $(CFG)
+	@mkdir -p $(CFG)

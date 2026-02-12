@@ -172,7 +172,7 @@ static size_t curY = 0;
 		console = fopen( "/dev/tty", "w" );
 		if( console == nullptr )
 		{
-			console = stdout;
+			console = stderr;
 		}
 
 		HideCursor( );
@@ -208,11 +208,11 @@ static size_t curY = 0;
 
 		ShowCursor( );
 
-		if( console != stdout )
+		if(( console != stdout ) && ( console != stderr ))
 		{
 			fclose( console );
-			console = stdout;
 		}
+		console = stdout;
 	}
 
 	void HideCursor( )

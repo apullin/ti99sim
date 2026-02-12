@@ -29,6 +29,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
+#include <cctype>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
 #include "common.hpp"
 #include "logger.hpp"
 #include "tms9900.hpp"
@@ -41,6 +48,7 @@
 #include "screenio.hpp"
 #include "option.hpp"
 #include "support.hpp"
+#include "memory.hpp"
 
 DBG_REGISTER( __FILE__ );
 
@@ -104,6 +112,378 @@ void PrintUsage( )
 	fprintf( stdout, "\n" );
 }
 
+static constexpr UINT32 MAX_HARNESS_TRANSFER = 4096;
+
+static std::string ToLower( std::string text )
+{
+	for( auto &ch : text )
+	{
+		ch = static_cast<char>( tolower( static_cast<unsigned char>( ch )));
+	}
+	return text;
+}
+
+static bool ParseUnsigned( const std::string &text, UINT32 &value )
+{
+	if( text.empty( ))
+	{
+		return false;
+	}
+
+	errno = 0;
+	char *end = nullptr;
+	unsigned long parsed = strtoul( text.c_str( ), &end, 0 );
+	if(( errno != 0 ) || ( end == text.c_str( )) || ( *end != '\0' ) || ( parsed > 0xFFFFFFFFul ))
+	{
+		return false;
+	}
+
+	value = static_cast<UINT32>( parsed );
+	return true;
+}
+
+static bool ReadUnsigned( std::istringstream &stream, UINT32 &value )
+{
+	std::string token;
+	if( !( stream >> token ))
+	{
+		return false;
+	}
+	return ParseUnsigned( token, value );
+}
+
+static bool IsValidRange( UINT32 start, UINT32 length, UINT32 limit )
+{
+	if(( length == 0 ) || ( start >= limit ) || ( length > limit ) || ( length > MAX_HARNESS_TRANSFER ))
+	{
+		return false;
+	}
+
+	return start + length <= limit;
+}
+
+static std::string HexValue( UINT32 value, int width )
+{
+	std::ostringstream out;
+	out << std::uppercase << std::hex << std::setfill( '0' ) << std::setw( width ) << value;
+	return out.str( );
+}
+
+static std::string HexDump( const UINT8 *data, size_t length )
+{
+	std::ostringstream out;
+	out << std::uppercase << std::hex << std::setfill( '0' );
+	for( size_t i = 0; i < length; i++ )
+	{
+		out << std::setw( 2 ) << static_cast<unsigned>( data[ i ] );
+	}
+	return out.str( );
+}
+
+static bool ReadByteList( std::istringstream &stream, std::vector<UINT8> &bytes )
+{
+	std::string token;
+	while( stream >> token )
+	{
+		UINT32 value;
+		if(( ParseUnsigned( token, value ) == false ) || ( value > 0xFF ))
+		{
+			return false;
+		}
+		bytes.push_back( static_cast<UINT8>( value ));
+	}
+	return !bytes.empty( );
+}
+
+static void PrintRegisters( iComputer *computer )
+{
+	iTMS9900 *cpu = computer->GetCPU( );
+
+	std::cout << "OK "
+		<< "PC=" << HexValue( cpu->GetPC( ), 4 ) << ' '
+		<< "WP=" << HexValue( cpu->GetWP( ), 4 ) << ' '
+		<< "ST=" << HexValue( cpu->GetST( ), 4 ) << ' '
+		<< "CLKS=" << cpu->GetClocks( ) << ' '
+		<< "ICNT=" << cpu->GetCounter( ) << ' '
+		<< "GROM=" << HexValue( computer->GetGromAddress( ), 4 )
+		<< '\n';
+}
+
+static bool RunHarnessCommand( cConsoleTI994A *console, iComputer *computer, const std::string &line )
+{
+	std::istringstream stream( line );
+	std::string command;
+	if( !( stream >> command ))
+	{
+		return true;
+	}
+
+	command = ToLower( command );
+
+	if(( command == "quit" ) || ( command == "exit" ))
+	{
+		std::cout << "OK\n";
+		return false;
+	}
+
+	if( command == "help" )
+	{
+		std::cout << "OK commands=help,exit,reset,regs,step,run_until_pc,key,type,"
+			"peek_cpu,poke_cpu,peek_vram,poke_vram,peek_grom,poke_grom,load_image,save_image\n";
+		return true;
+	}
+
+	if( command == "reset" )
+	{
+		computer->Reset( );
+		std::cout << "OK\n";
+		return true;
+	}
+
+	if( command == "regs" )
+	{
+		PrintRegisters( computer );
+		return true;
+	}
+
+	if( command == "step" )
+	{
+		UINT32 count = 1;
+		std::string token;
+		if( stream >> token )
+		{
+			if(( ParseUnsigned( token, count ) == false ) || ( count == 0 ))
+			{
+				std::cout << "ERR invalid step count\n";
+				return true;
+			}
+		}
+
+		for( UINT32 i = 0; i < count; i++ )
+		{
+			computer->Step( );
+		}
+		PrintRegisters( computer );
+		return true;
+	}
+
+	if( command == "run_until_pc" )
+	{
+		UINT32 target;
+		UINT32 maxSteps;
+		if(( ReadUnsigned( stream, target ) == false ) || ( target > 0xFFFF ) || ( ReadUnsigned( stream, maxSteps ) == false ))
+		{
+			std::cout << "ERR usage: run_until_pc <pc> <max_steps>\n";
+			return true;
+		}
+
+		iTMS9900 *cpu = computer->GetCPU( );
+		UINT32 steps = 0;
+		while(( cpu->GetPC( ) != static_cast<ADDRESS>( target )) && ( steps < maxSteps ))
+		{
+			computer->Step( );
+			steps++;
+		}
+
+		if( cpu->GetPC( ) == static_cast<ADDRESS>( target ))
+		{
+			std::cout << "OK steps=" << steps << ' ' << "PC=" << HexValue( cpu->GetPC( ), 4 ) << '\n';
+		}
+		else
+		{
+			std::cout << "ERR timeout PC=" << HexValue( cpu->GetPC( ), 4 ) << '\n';
+		}
+		return true;
+	}
+
+	if( command == "key" )
+	{
+		std::string token;
+		if( !( stream >> token ))
+		{
+			std::cout << "ERR usage: key <code>\n";
+			return true;
+		}
+
+		int keyCode;
+		if( token.size( ) == 1 )
+		{
+			keyCode = static_cast<unsigned char>( token[ 0 ] );
+		}
+		else
+		{
+			UINT32 value;
+			if( ParseUnsigned( token, value ) == false )
+			{
+				std::cout << "ERR invalid key value\n";
+				return true;
+			}
+			keyCode = static_cast<int>( value );
+		}
+
+		console->InjectKey( keyCode );
+		std::cout << "OK\n";
+		return true;
+	}
+
+	if( command == "type" )
+	{
+		std::string text;
+		std::getline( stream, text );
+		if(( text.empty( ) == false ) && ( text[ 0 ] == ' ' ))
+		{
+			text.erase( 0, 1 );
+		}
+
+		for( char ch : text )
+		{
+			console->InjectKey( static_cast<unsigned char>( ch ));
+		}
+		std::cout << "OK count=" << text.size( ) << '\n';
+		return true;
+	}
+
+	if(( command == "peek_cpu" ) || ( command == "peek_vram" ) || ( command == "peek_grom" ))
+	{
+		UINT32 address;
+		UINT32 length;
+		if(( ReadUnsigned( stream, address ) == false ) || ( ReadUnsigned( stream, length ) == false ))
+		{
+			std::cout << "ERR usage: " << command << " <address> <length>\n";
+			return true;
+		}
+
+		UINT32 limit = ( command == "peek_vram" ) ? 0x4000 : 0x10000;
+		if( IsValidRange( address, length, limit ) == false )
+		{
+			std::cout << "ERR invalid range\n";
+			return true;
+		}
+
+		std::vector<UINT8> data( length );
+		if( command == "peek_cpu" )
+		{
+			for( UINT32 i = 0; i < length; i++ )
+			{
+				data[ i ] = cpuMemory.ReadByte( static_cast<UINT16>( address + i ));
+			}
+		}
+		else if( command == "peek_vram" )
+		{
+			UINT8 *vram = computer->GetVideoMemory( );
+			for( UINT32 i = 0; i < length; i++ )
+			{
+				data[ i ] = vram[ address + i ];
+			}
+		}
+		else
+		{
+			for( UINT32 i = 0; i < length; i++ )
+			{
+				data[ i ] = gplMemory.ReadByte( static_cast<UINT16>( address + i ));
+			}
+		}
+
+		std::cout << "OK " << HexDump( data.data( ), data.size( )) << '\n';
+		return true;
+	}
+
+	if(( command == "poke_cpu" ) || ( command == "poke_vram" ) || ( command == "poke_grom" ))
+	{
+		UINT32 address;
+		if( ReadUnsigned( stream, address ) == false )
+		{
+			std::cout << "ERR usage: " << command << " <address> <byte0> [byte1 ...]\n";
+			return true;
+		}
+
+		std::vector<UINT8> values;
+		if( ReadByteList( stream, values ) == false )
+		{
+			std::cout << "ERR invalid byte list\n";
+			return true;
+		}
+
+		UINT32 limit = ( command == "poke_vram" ) ? 0x4000 : 0x10000;
+		if( IsValidRange( address, static_cast<UINT32>( values.size( )), limit ) == false )
+		{
+			std::cout << "ERR invalid range\n";
+			return true;
+		}
+
+		if( command == "poke_cpu" )
+		{
+			for( size_t i = 0; i < values.size( ); i++ )
+			{
+				cpuMemory.WriteByte( static_cast<UINT16>( address + i ), values[ i ] );
+			}
+		}
+		else if( command == "poke_vram" )
+		{
+			UINT8 *vram = computer->GetVideoMemory( );
+			for( size_t i = 0; i < values.size( ); i++ )
+			{
+				vram[ address + i ] = values[ i ];
+			}
+		}
+		else
+		{
+			for( size_t i = 0; i < values.size( ); i++ )
+			{
+				gplMemory.WriteByte( static_cast<UINT16>( address + i ), values[ i ] );
+			}
+		}
+
+		std::cout << "OK wrote=" << values.size( ) << '\n';
+		return true;
+	}
+
+	if(( command == "load_image" ) || ( command == "save_image" ))
+	{
+		std::string image;
+		if( !( stream >> image ))
+		{
+			std::cout << "ERR usage: " << command << " <filename>\n";
+			return true;
+		}
+
+		bool result = ( command == "load_image" ) ? computer->LoadImage( image.c_str( )) : computer->SaveImage( image.c_str( ));
+		if( result )
+		{
+			std::cout << "OK\n";
+		}
+		else
+		{
+			std::cout << "ERR " << command << " failed\n";
+		}
+		return true;
+	}
+
+	std::cout << "ERR unknown command\n";
+	return true;
+}
+
+static void RunHarness( cConsoleTI994A *console, iComputer *computer )
+{
+	std::cout << "READY\n";
+	std::cout.flush( );
+
+	std::string line;
+	while( std::getline( std::cin, line ))
+	{
+		if(( line.empty( ) == false ) && ( line.back( ) == '\r' ))
+		{
+			line.pop_back( );
+		}
+
+		if( RunHarnessCommand( console, computer, line ) == false )
+		{
+			break;
+		}
+		std::cout.flush( );
+	}
+}
+
 int main( int argc, char *argv[] )
 {
 	FUNCTION_ENTRY( nullptr, "main", true );
@@ -111,12 +491,14 @@ int main( int argc, char *argv[] )
 	int refreshRate = 60;
 	bool useCF7     = true;
 	bool useUCSD    = false;
+	bool harnessMode = false;
 
 	sOption optList[ ] =
 	{
 		{  0,  "cf7=*<filename>",     OPT_NONE,                      0,     nullptr,         ParseCF7,       "Use <filename> for CF7+ disk image" },
 		{  0,  "console=*<filename>", OPT_NONE,                      0,     nullptr,         ParseConsole,   "Use <filename> for system ROM image" },
 		{  0,  "dsk*n=<filename>",    OPT_NONE,                      0,     nullptr,         ParseDisk,      "Use <filename> disk image for DSKn" },
+		{  0,  "harness",             OPT_VALUE_SET | OPT_SIZE_BOOL, true,  &harnessMode,    nullptr,        "Enable stdin/stdout harness mode" },
 		{  0,  "no-cf7",              OPT_VALUE_SET | OPT_SIZE_BOOL, false, &useCF7,         nullptr,        "Disable CF7+ disk support" },
 		{  0,  "NTSC",                OPT_VALUE_SET | OPT_SIZE_INT,  60,    &refreshRate,    nullptr,        "Emulate a NTSC display (60Hz)" },
 		{  0,  "PAL",                 OPT_VALUE_SET | OPT_SIZE_INT,  50,    &refreshRate,    nullptr,        "Emulate a PAL display (50Hz)" },
@@ -185,8 +567,11 @@ int main( int argc, char *argv[] )
 
 	SaveConsoleSettings( );
 
-	HideCursor( );
-	ClearScreen( );
+	if( harnessMode == false )
+	{
+		HideCursor( );
+		ClearScreen( );
+	}
 
 	cRefPtr<cCartridge> consoleROM = consoleFile.empty( ) ? nullptr : new cCartridge( consoleFile );
 
@@ -233,12 +618,29 @@ int main( int argc, char *argv[] )
 		computer->LoadImage( imgFile.c_str( ));
 	}
 
-	computer->Run( );
+	if( harnessMode )
+	{
+		cConsoleTI994A *console = dynamic_cast<cConsoleTI994A *>( computer.get( ));
+		if( console == nullptr )
+		{
+			fprintf( stderr, "Harness mode requires cConsoleTI994A\n" );
+			RestoreConsoleSettings( );
+			return -1;
+		}
 
-	ClearScreen( );
-	ShowCursor( );
+		RunHarness( console, computer.get( ));
 
-	RestoreConsoleSettings( );
+		RestoreConsoleSettings( );
+	}
+	else
+	{
+		computer->Run( );
+
+		ClearScreen( );
+		ShowCursor( );
+
+		RestoreConsoleSettings( );
+	}
 
 	return 0;
 }

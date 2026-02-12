@@ -49,6 +49,7 @@ class cConsoleTI994A :
 public:
 
 	cConsoleTI994A( iCartridge *ctg, iTMS9918A * = nullptr );
+	void InjectKey( int ch );
 
 	// iComputer methods
 	virtual int ReadCRU( ADDRESS ) override;

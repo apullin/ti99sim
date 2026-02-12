@@ -70,6 +70,11 @@ cConsoleTI994A::~cConsoleTI994A( )
 {
 }
 
+void cConsoleTI994A::InjectKey( int ch )
+{
+	KeyPressed( ch );
+}
+
 int cConsoleTI994A::ReadCRU( ADDRESS address )
 {
 	static UINT8 Keys[ 8 ][ 8 ] =

@@ -225,6 +225,10 @@ if(TI99SIM_BUILD_SDL)
 endif()
 
 if(TI99SIM_BUILD_UTILS)
+  add_executable(ti_tool_itest src/util/itest.cpp)
+  set_target_properties(ti_tool_itest PROPERTIES OUTPUT_NAME "ti-itest")
+  target_link_libraries(ti_tool_itest PRIVATE ti_core Threads::Threads ${TI99SIM_RT_LIB})
+
   add_executable(ti_tool_catalog src/util/catalog.cpp)
   set_target_properties(ti_tool_catalog PROPERTIES OUTPUT_NAME "catalog")
   target_link_libraries(ti_tool_catalog PRIVATE ti_core Threads::Threads ${TI99SIM_RT_LIB})

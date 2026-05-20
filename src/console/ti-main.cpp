@@ -26,11 +26,13 @@
 //
 //----------------------------------------------------------------------------
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cerrno>
 #include <cctype>
+#include <deque>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -113,6 +115,104 @@ void PrintUsage( )
 }
 
 static constexpr UINT32 MAX_HARNESS_TRANSFER = 4096;
+static constexpr size_t HARNESS_TRACE_CAP = 512;
+static std::deque<ADDRESS> gHarnessTrace;
+static UINT64 gHarnessStepCounter = 0;
+
+struct sHarnessKeyEvent
+{
+	UINT64 Step;
+	int KeyCode;
+	UINT32 Repeat;
+	UINT32 Period;
+};
+
+static std::vector<sHarnessKeyEvent> gHarnessKeyEvents;
+
+static void RecordHarnessPC( iComputer *computer )
+{
+	iTMS9900 *cpu = computer->GetCPU( );
+	gHarnessTrace.push_back( cpu->GetPC( ));
+	if( gHarnessTrace.size( ) > HARNESS_TRACE_CAP )
+	{
+		gHarnessTrace.pop_front( );
+	}
+}
+
+static bool ParseUnsigned( const std::string &text, UINT32 &value );
+
+static bool ParseHarnessKeyCode( const std::string &token, int &keyCode )
+{
+	if( token.empty( ))
+	{
+		return false;
+	}
+
+	if( token.size( ) == 1 )
+	{
+		keyCode = static_cast<unsigned char>( token[ 0 ] );
+		return true;
+	}
+
+	UINT32 value;
+	if( ParseUnsigned( token, value ) == false )
+	{
+		return false;
+	}
+
+	keyCode = static_cast<int>( value );
+	return true;
+}
+
+static void ClearHarnessKeyEvents( )
+{
+	gHarnessKeyEvents.clear( );
+}
+
+static void QueueHarnessKeyEvent( UINT64 step, int keyCode, UINT32 repeat, UINT32 period )
+{
+	if( repeat == 0 )
+	{
+		repeat = 1;
+	}
+	if( period == 0 )
+	{
+		period = 1;
+	}
+
+	gHarnessKeyEvents.push_back( sHarnessKeyEvent{ step, keyCode, repeat, period });
+	std::sort( gHarnessKeyEvents.begin( ), gHarnessKeyEvents.end( ),
+		[]( const sHarnessKeyEvent &lhs, const sHarnessKeyEvent &rhs )
+		{
+			if( lhs.Step != rhs.Step ) return lhs.Step < rhs.Step;
+			return lhs.KeyCode < rhs.KeyCode;
+		});
+}
+
+static void ProcessHarnessKeyEvents( cConsoleTI994A *console )
+{
+	while(( gHarnessKeyEvents.empty( ) == false ) && ( gHarnessKeyEvents.front( ).Step <= gHarnessStepCounter ))
+	{
+		sHarnessKeyEvent ev = gHarnessKeyEvents.front( );
+		gHarnessKeyEvents.erase( gHarnessKeyEvents.begin( ));
+		console->InjectKey( ev.KeyCode );
+
+		if( ev.Repeat > 1 )
+		{
+			ev.Repeat--;
+			ev.Step += ev.Period;
+			QueueHarnessKeyEvent( ev.Step, ev.KeyCode, ev.Repeat, ev.Period );
+		}
+	}
+}
+
+static void HarnessStep( cConsoleTI994A *console, iComputer *computer )
+{
+	ProcessHarnessKeyEvents( console );
+	RecordHarnessPC( computer );
+	computer->Step( );
+	gHarnessStepCounter++;
+}
 
 static std::string ToLower( std::string text )
 {
@@ -209,6 +309,22 @@ static void PrintRegisters( iComputer *computer )
 		<< '\n';
 }
 
+static void PrintAllRegisters( iComputer *computer )
+{
+	iTMS9900 *cpu = computer->GetCPU( );
+	ADDRESS wp = cpu->GetWP( );
+	std::cout << "OK "
+		<< "PC=" << HexValue( cpu->GetPC( ), 4 ) << ' '
+		<< "WP=" << HexValue( wp, 4 ) << ' '
+		<< "ST=" << HexValue( cpu->GetST( ), 4 );
+	for( int i = 0; i < 16; i++ )
+	{
+		UINT16 reg = cpuMemory.ReadWord( static_cast<UINT16>( wp + i * 2 ));
+		std::cout << ' ' << "R" << i << '=' << HexValue( reg, 4 );
+	}
+	std::cout << '\n';
+}
+
 static bool RunHarnessCommand( cConsoleTI994A *console, iComputer *computer, const std::string &line )
 {
 	std::istringstream stream( line );
@@ -228,14 +344,17 @@ static bool RunHarnessCommand( cConsoleTI994A *console, iComputer *computer, con
 
 	if( command == "help" )
 	{
-		std::cout << "OK commands=help,exit,reset,regs,step,run_until_pc,key,type,"
-			"peek_cpu,poke_cpu,peek_vram,poke_vram,peek_grom,poke_grom,load_image,save_image\n";
+		std::cout << "OK commands=help,exit,reset,regs,regs_full,set_regs,clear_keys,clear_key_events,trace_last,harness_status,"
+			"step,run_until_pc,key,key_queue,key_hold,type,peek_cpu,poke_cpu,peek_vram,poke_vram,peek_grom,poke_grom,load_image,save_image\n";
 		return true;
 	}
 
 	if( command == "reset" )
 	{
 		computer->Reset( );
+		gHarnessStepCounter = 0;
+		gHarnessTrace.clear( );
+		ClearHarnessKeyEvents( );
 		std::cout << "OK\n";
 		return true;
 	}
@@ -243,6 +362,97 @@ static bool RunHarnessCommand( cConsoleTI994A *console, iComputer *computer, con
 	if( command == "regs" )
 	{
 		PrintRegisters( computer );
+		return true;
+	}
+
+	if( command == "regs_full" )
+	{
+		PrintAllRegisters( computer );
+		return true;
+	}
+
+	if( command == "set_regs" )
+	{
+		UINT32 pc;
+		UINT32 wp;
+		UINT32 st = 0;
+
+		if(( ReadUnsigned( stream, pc ) == false ) || ( pc > 0xFFFF ) ||
+		   ( ReadUnsigned( stream, wp ) == false ) || ( wp > 0xFFFF ))
+		{
+			std::cout << "ERR usage: set_regs <pc> <wp> [st]\n";
+			return true;
+		}
+
+		std::string token;
+		if( stream >> token )
+		{
+			if(( ParseUnsigned( token, st ) == false ) || ( st > 0xFFFF ))
+			{
+				std::cout << "ERR invalid st value\n";
+				return true;
+			}
+		}
+		else
+		{
+			st = computer->GetCPU( )->GetST( );
+		}
+
+		iTMS9900 *cpu = computer->GetCPU( );
+		cpu->SetPC( static_cast<ADDRESS>( pc ));
+		cpu->SetWP( static_cast<ADDRESS>( wp ));
+		cpu->SetST( static_cast<UINT16>( st ));
+		PrintRegisters( computer );
+		return true;
+	}
+
+	if( command == "clear_keys" )
+	{
+		console->ClearKeyBuffer( );
+		ClearHarnessKeyEvents( );
+		std::cout << "OK\n";
+		return true;
+	}
+
+	if( command == "clear_key_events" )
+	{
+		ClearHarnessKeyEvents( );
+		std::cout << "OK\n";
+		return true;
+	}
+
+	if( command == "trace_last" )
+	{
+		UINT32 count = 32;
+		std::string token;
+		if( stream >> token )
+		{
+			if(( ParseUnsigned( token, count ) == false ) || ( count == 0 ))
+			{
+				std::cout << "ERR invalid trace count\n";
+				return true;
+			}
+		}
+		if( count > HARNESS_TRACE_CAP )
+		{
+			count = static_cast<UINT32>( HARNESS_TRACE_CAP );
+		}
+		size_t have = gHarnessTrace.size( );
+		size_t start = ( have > count ) ? ( have - count ) : 0;
+		std::cout << "OK";
+		for( size_t i = start; i < have; i++ )
+		{
+			std::cout << ' ' << HexValue( gHarnessTrace[ i ], 4 );
+		}
+		std::cout << '\n';
+		return true;
+	}
+
+	if( command == "harness_status" )
+	{
+		std::cout << "OK "
+			<< "step=" << gHarnessStepCounter << ' '
+			<< "pending_keys=" << gHarnessKeyEvents.size( ) << '\n';
 		return true;
 	}
 
@@ -261,7 +471,7 @@ static bool RunHarnessCommand( cConsoleTI994A *console, iComputer *computer, con
 
 		for( UINT32 i = 0; i < count; i++ )
 		{
-			computer->Step( );
+			HarnessStep( console, computer );
 		}
 		PrintRegisters( computer );
 		return true;
@@ -281,7 +491,7 @@ static bool RunHarnessCommand( cConsoleTI994A *console, iComputer *computer, con
 		UINT32 steps = 0;
 		while(( cpu->GetPC( ) != static_cast<ADDRESS>( target )) && ( steps < maxSteps ))
 		{
-			computer->Step( );
+			HarnessStep( console, computer );
 			steps++;
 		}
 
@@ -305,24 +515,101 @@ static bool RunHarnessCommand( cConsoleTI994A *console, iComputer *computer, con
 			return true;
 		}
 
-		int keyCode;
-		if( token.size( ) == 1 )
+		int keyCode = 0;
+		if( ParseHarnessKeyCode( token, keyCode ) == false )
 		{
-			keyCode = static_cast<unsigned char>( token[ 0 ] );
-		}
-		else
-		{
-			UINT32 value;
-			if( ParseUnsigned( token, value ) == false )
-			{
-				std::cout << "ERR invalid key value\n";
-				return true;
-			}
-			keyCode = static_cast<int>( value );
+			std::cout << "ERR invalid key value\n";
+			return true;
 		}
 
 		console->InjectKey( keyCode );
 		std::cout << "OK\n";
+		return true;
+	}
+
+	if( command == "key_queue" )
+	{
+		UINT32 delay = 0;
+		std::string keyToken;
+		UINT32 repeat = 1;
+		UINT32 period = 1;
+
+		if(( ReadUnsigned( stream, delay ) == false ) || !( stream >> keyToken ))
+		{
+			std::cout << "ERR usage: key_queue <delay_steps> <code> [repeat] [period]\n";
+			return true;
+		}
+
+		int keyCode = 0;
+		if( ParseHarnessKeyCode( keyToken, keyCode ) == false )
+		{
+			std::cout << "ERR invalid key value\n";
+			return true;
+		}
+
+		std::string token;
+		if( stream >> token )
+		{
+			if(( ParseUnsigned( token, repeat ) == false ) || ( repeat == 0 ))
+			{
+				std::cout << "ERR invalid repeat value\n";
+				return true;
+			}
+		}
+		if( stream >> token )
+		{
+			if(( ParseUnsigned( token, period ) == false ) || ( period == 0 ))
+			{
+				std::cout << "ERR invalid period value\n";
+				return true;
+			}
+		}
+
+		QueueHarnessKeyEvent( gHarnessStepCounter + delay, keyCode, repeat, period );
+		std::cout << "OK "
+			<< "queued=1 "
+			<< "repeat=" << repeat << ' '
+			<< "period=" << period << ' '
+			<< "step=" << ( gHarnessStepCounter + delay ) << '\n';
+		return true;
+	}
+
+	if( command == "key_hold" )
+	{
+		std::string keyToken;
+		UINT32 duration = 0;
+		UINT32 period = 256;
+
+		if( !( stream >> keyToken ) || ( ReadUnsigned( stream, duration ) == false ) || ( duration == 0 ))
+		{
+			std::cout << "ERR usage: key_hold <code> <duration_steps> [period_steps]\n";
+			return true;
+		}
+
+		int keyCode = 0;
+		if( ParseHarnessKeyCode( keyToken, keyCode ) == false )
+		{
+			std::cout << "ERR invalid key value\n";
+			return true;
+		}
+
+		std::string token;
+		if( stream >> token )
+		{
+			if(( ParseUnsigned( token, period ) == false ) || ( period == 0 ))
+			{
+				std::cout << "ERR invalid period value\n";
+				return true;
+			}
+		}
+
+		UINT32 repeat = ( duration + period - 1 ) / period;
+		QueueHarnessKeyEvent( gHarnessStepCounter, keyCode, repeat, period );
+		std::cout << "OK "
+			<< "queued=1 "
+			<< "repeat=" << repeat << ' '
+			<< "period=" << period << ' '
+			<< "duration=" << duration << '\n';
 		return true;
 	}
 

@@ -75,6 +75,13 @@ void cConsoleTI994A::InjectKey( int ch )
 	KeyPressed( ch );
 }
 
+void cConsoleTI994A::ClearKeyBuffer( )
+{
+	m_KeyHead = 0;
+	m_KeyTail = 0;
+	memset( m_KeyBuffer, 0, sizeof( m_KeyBuffer ));
+}
+
 int cConsoleTI994A::ReadCRU( ADDRESS address )
 {
 	static UINT8 Keys[ 8 ][ 8 ] =
@@ -284,9 +291,6 @@ void cConsoleTI994A::Run( )
 
 		Step( );
 
-		// Let the base class simulate a 50/60Hz VDP interrupt
-		TimerHookProc( m_CPU->GetClocks( ));
-
 		if(( mode == RUN ) && ::KeyPressed( ))
 		{
 			int ch = GetKey( );
@@ -308,6 +312,8 @@ void cConsoleTI994A::Run( )
 bool cConsoleTI994A::Step( )
 {
 	m_CPU->Step( );
+	// Keep retrace timing active for single-step users (including harness mode).
+	TimerHookProc( m_CPU->GetClocks( ));
 	if( m_CPU->GetPC( ) == 0x0070 )
 	{
 		m_GromCounter++;

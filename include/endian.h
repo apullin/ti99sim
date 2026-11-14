@@ -4,22 +4,22 @@
 #if defined( __APPLE__ )
 	#include <machine/endian.h>
 
-	#ifndef __BIG_ENDIAN
-		#ifdef BIG_ENDIAN
-			#define __BIG_ENDIAN BIG_ENDIAN
-		#endif
+	#ifdef __BIG_ENDIAN
+		#undef __BIG_ENDIAN
+	#endif
+	#ifdef __LITTLE_ENDIAN
+		#undef __LITTLE_ENDIAN
+	#endif
+	#ifdef __BYTE_ORDER
+		#undef __BYTE_ORDER
 	#endif
 
-	#ifndef __LITTLE_ENDIAN
-		#ifdef LITTLE_ENDIAN
-			#define __LITTLE_ENDIAN LITTLE_ENDIAN
-		#endif
-	#endif
-
-	#ifndef __BYTE_ORDER
-		#ifdef BYTE_ORDER
-			#define __BYTE_ORDER BYTE_ORDER
-		#endif
+	#define __BIG_ENDIAN 4321
+	#define __LITTLE_ENDIAN 1234
+	#if defined( __BYTE_ORDER__ ) && defined( __ORDER_BIG_ENDIAN__ ) && ( __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__ )
+		#define __BYTE_ORDER __BIG_ENDIAN
+	#else
+		#define __BYTE_ORDER __LITTLE_ENDIAN
 	#endif
 #else
 	#include_next <endian.h>

@@ -1200,7 +1200,7 @@ void opcode_JOP( )
 //-----------------------------------------------------------------------------
 void opcode_SBO( )
 {
-	int cru = ( ReadMemoryW( WP + 2 * 12 ) >> 1 ) + ( curOpCode & 0x00FF );
+	int cru = ( ReadMemoryW( WP + 2 * 12 ) >> 1 ) + static_cast<INT8>( curOpCode & 0x00FF );
 	ClockCycleCounter += 2;
 	WriteCRU( CRU_Object, cru, 1, 1 );
 }
@@ -1210,7 +1210,7 @@ void opcode_SBO( )
 //-----------------------------------------------------------------------------
 void opcode_SBZ( )
 {
-	int cru = ( ReadMemoryW( WP + 2 * 12 ) >> 1 ) + ( curOpCode & 0x00FF );
+	int cru = ( ReadMemoryW( WP + 2 * 12 ) >> 1 ) + static_cast<INT8>( curOpCode & 0x00FF );
 	ClockCycleCounter += 2;
 	WriteCRU( CRU_Object, cru, 1, 0 );
 }
@@ -1220,7 +1220,7 @@ void opcode_SBZ( )
 //-----------------------------------------------------------------------------
 void opcode_TB( )
 {
-	int cru = ( ReadMemoryW( WP + 2 * 12 ) >> 1 ) + ( curOpCode & 0x00FF );
+	int cru = ( ReadMemoryW( WP + 2 * 12 ) >> 1 ) + static_cast<INT8>( curOpCode & 0x00FF );
 	ClockCycleCounter += 2;
 	if( ReadCRU( CRU_Object, cru, 1 ) & 1 )
 	{

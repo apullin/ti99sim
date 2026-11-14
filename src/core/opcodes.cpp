@@ -163,8 +163,10 @@ static UINT16 ReadMemoryW( UINT16 address )
 
 	UINT16 retVal = cpuMemory.ReadWord( address );
 
-	// Add 4 clock cycles if we're accessing 8-bit memory
-	ClockCycleCounter += 2 + ( flags & MEMFLG_8BIT );
+	// Add 4 wait-state clock cycles if we're accessing the 8-bit multiplexed bus.
+	// Base 2-clock memory cycle times are already included in OpCodes[].clocks
+	// and GetAddress() per TMS9900 Data Manual Table 3.
+	ClockCycleCounter += ( flags & MEMFLG_8BIT );
 
 	if(( flags & ( MEMFLG_TRAP_READ | MEMFLG_READ )) || (( flags & MEMFLG_FETCH ) && ( isFetch == true )))
 	{
@@ -180,8 +182,8 @@ static UINT8 ReadMemoryB( UINT16 address )
 
 	UINT8 retVal = cpuMemory.ReadByte( address );
 
-	// Add 4 clock cycles if we're accessing 8-bit memory
-	ClockCycleCounter += 2 + ( flags & MEMFLG_8BIT );
+	// Add 4 wait-state clock cycles if we're accessing the 8-bit multiplexed bus
+	ClockCycleCounter += ( flags & MEMFLG_8BIT );
 
 	if( flags & ( MEMFLG_TRAP_READ | MEMFLG_READ ))
 	{
@@ -197,8 +199,8 @@ static void WriteMemoryW( UINT16 address, UINT16 value )
 
 	UINT8 flags = MemFlags[ address ] | ( MemFlags[ address + 1 ] & MEMFLG_DEBUG );
 
-	// Add 4 clock cycles if we're accessing 8-bit memory
-	ClockCycleCounter += 2 + ( flags & MEMFLG_8BIT );
+	// Add 4 wait-state clock cycles if we're accessing the 8-bit multiplexed bus
+	ClockCycleCounter += ( flags & MEMFLG_8BIT );
 
 	if( flags & ( MEMFLG_TRAP_WRITE | MEMFLG_WRITE ))
 	{
@@ -212,8 +214,8 @@ static void WriteMemoryB( UINT16 address, UINT8 value )
 {
 	UINT8 flags = MemFlags[ address ];
 
-	// Add 4 clock cycles if we're accessing 8-bit memory
-	ClockCycleCounter += 2 + ( flags & MEMFLG_8BIT );
+	// Add 4 wait-state clock cycles if we're accessing the 8-bit multiplexed bus
+	ClockCycleCounter += ( flags & MEMFLG_8BIT );
 
 	if( flags & ( MEMFLG_TRAP_WRITE | MEMFLG_WRITE ))
 	{
@@ -299,7 +301,7 @@ sOpCode *LookupOpCode( UINT16 opcode )
 
 static void _ExecuteOpCode( sOpCode *op )
 {
-	ClockCycleCounter += op->clocks - 2;
+	ClockCycleCounter += op->clocks;
 	((void (*)( ))op->function )( );
 }
 
@@ -346,13 +348,16 @@ static UINT16 GetAddress( UINT16 opCode, size_t size )
 			address = ( UINT16 ) ( WP + 2 * reg );
 			break;
 		case 0x0010 :
+			ClockCycleCounter += 4;
 			address = ReadMemoryW( WP + 2 * reg );
 			break;
 		case 0x0030 :
+			ClockCycleCounter += ( size == 1 ) ? 6 : 8;
 			address = ReadMemoryW( WP + 2 * reg );
 			WriteMemoryW( WP + 2 * reg, ( UINT16 ) ( address + size ));
 			break;
 		case 0x0020 :
+			ClockCycleCounter += 8;
 			address = Fetch( );
 			if( reg )
 			{
@@ -408,6 +413,7 @@ static bool CheckInterrupt( )
 		mask <<= 1;
 	}
 
+	ClockCycleCounter += ( level == 0 ) ? 26 : 22;
 	ContextSwitch( level * 4 );
 
 	if( level != 0 )
@@ -739,7 +745,9 @@ void opcode_B( )
 void opcode_X( )
 {
 	curOpCode = ReadMemoryW( GetAddress( curOpCode, 2 ));
-	_ExecuteInstruction( curOpCode );
+	sOpCode *op = LookupOpCode( curOpCode );
+	ClockCycleCounter += op->clocks - 4;
+	((void (*)( ))op->function )( );
 }
 
 //-----------------------------------------------------------------------------
@@ -1201,7 +1209,6 @@ void opcode_JOP( )
 void opcode_SBO( )
 {
 	int cru = ( ReadMemoryW( WP + 2 * 12 ) >> 1 ) + static_cast<INT8>( curOpCode & 0x00FF );
-	ClockCycleCounter += 2;
 	WriteCRU( CRU_Object, cru, 1, 1 );
 }
 
@@ -1211,7 +1218,6 @@ void opcode_SBO( )
 void opcode_SBZ( )
 {
 	int cru = ( ReadMemoryW( WP + 2 * 12 ) >> 1 ) + static_cast<INT8>( curOpCode & 0x00FF );
-	ClockCycleCounter += 2;
 	WriteCRU( CRU_Object, cru, 1, 0 );
 }
 
@@ -1221,7 +1227,6 @@ void opcode_SBZ( )
 void opcode_TB( )
 {
 	int cru = ( ReadMemoryW( WP + 2 * 12 ) >> 1 ) + static_cast<INT8>( curOpCode & 0x00FF );
-	ClockCycleCounter += 2;
 	if( ReadCRU( CRU_Object, cru, 1 ) & 1 )
 	{
 		ST |= TMS_EQUAL;
@@ -1396,9 +1401,19 @@ void opcode_DIV( )
 	{
 		ST &= ~TMS_OVERFLOW;
 		dst = ( dst << 16 ) | ReadMemoryW( dstAddress + 2 );
-		WriteMemoryW( dstAddress, ( UINT16 ) ( dst / src ));
-		WriteMemoryW( dstAddress + 2, ( UINT16 ) ( dst % src ));
-		ClockCycleCounter += ( 92 + 124 ) / 2 - 16;
+		UINT16 quotient = ( UINT16 ) ( dst / src );
+		UINT16 remainder = ( UINT16 ) ( dst % src );
+		WriteMemoryW( dstAddress, quotient );
+		WriteMemoryW( dstAddress + 2, remainder );
+
+		UINT16 value = remainder;
+		UINT32 significantBits = 0;
+		while( value != 0 )
+		{
+			value >>= 1;
+			significantBits++;
+		}
+		ClockCycleCounter += 92 + 2 * significantBits - 16;
 	}
 	else
 	{
